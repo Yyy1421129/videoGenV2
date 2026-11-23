@@ -55,6 +55,12 @@ DOWNWEIGHT = {
     "seedance_backwalk_01.mp4",
     "seedance_pier_01.mp4",
     "seedance_swing_01.mp4",
+    # 2026-11-23 clips where the body scale changes along the shot
+    "act_walk_hall_01.mp4",
+    "act_walk_back_01.mp4",
+    "act_walk_back_short_01.mp4",
+    "ref_walk_back_01.mp4",
+    "ref_walk_back_02.mp4",
 }
 
 
@@ -334,6 +340,7 @@ def main():
     cfg = WAN_CONFIGS["ti2v-5B"]
     device = torch.device("cuda")
     captions = sorted({r["caption"] for r in rows})
+    texts = captions + [""]
     print("T5_ENCODE %s unique captions" % len(captions), flush=True)
     t5 = T5EncoderModel(
         text_len=cfg.text_len,
@@ -342,9 +349,17 @@ def main():
         checkpoint_path=str(WAN_CKPT / cfg.t5_checkpoint),
         tokenizer_path=str(WAN_CKPT / cfg.t5_tokenizer),
     )
-    encoded = t5(captions + [""], torch.device("cpu"))
-    cache = {text: emb.detach().cpu() for text, emb in zip(captions + [""], encoded)}
-    del t5
+    # One forward pads every caption to 512 tokens. umT5-XXL attention then
+    # scales with the batch, and 105 captions exceeded the 24G host cap.
+    encoded = []
+    batch = 16
+    for start in range(0, len(texts), batch):
+        chunk = t5(texts[start:start + batch], torch.device("cpu"))
+        encoded.extend(emb.detach().cpu().contiguous() for emb in chunk)
+        del chunk
+        print("T5_BATCH %s/%s" % (min(start + batch, len(texts)), len(texts)), flush=True)
+    cache = {text: emb for text, emb in zip(texts, encoded)}
+    del t5, encoded
     print("T5_FREED", flush=True)
 
     vae = Wan2_2_VAE(
