@@ -9,6 +9,15 @@ The remaining frames are the sampled window, so the loss asks for that
 window's motion rather than the pinned pose. The other steps noise every
 frame and score all of them. The reference sheets are not used.
 
+Noise defaults to the shift-5 map, which piles steps near sigma 1. Pass
+--sigma-min and --sigma-max to draw sigma uniformly inside that interval
+instead, so the loss sees the frames where the person is already visible.
+
+With --phases, each step is either an identity window or an action phase
+from that manifest. Identity steps noise every frame. Action steps do the
+same on half of their draws, and on the other half keep the window's own
+first latent frame clean. Far-frame clip references are not used.
+
 With --pin-first, every step keeps the first latent frame clean at timestep
 0 and leaves it out of the loss. That frame is the encoded window, so the
 later frames continue the clip's own pose. --sheet-prob replaces it with the
@@ -180,6 +189,35 @@ def other_index(nframes, start, window, rng, gap=16):
     return None
 
 
+def load_phases(path):
+    rows = []
+    for line in Path(path).read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            rows.append(json.loads(line))
+    if not rows:
+        raise SystemExit("empty phase manifest: %s" % path)
+    for row in rows:
+        if row["frames"] % 4 != 1:
+            raise SystemExit("phase %s length %s is not 4n+1" % (row["id"], row["frames"]))
+        if row["role"] not in ("identity", "action"):
+            raise SystemExit("phase %s has role %s" % (row["id"], row["role"]))
+        row["sample_weight"] = float(row.get("sample_weight", 1.0))
+    identity = [row for row in rows if row["role"] == "identity"]
+    action = [row for row in rows if row["role"] == "action"]
+    if not identity or not action:
+        raise SystemExit("phase manifest needs both identity and action windows")
+    return identity, action
+
+
+def phase_video(row, width, height):
+    if row["source"] == "sheet":
+        frame = reference_tensor(REFS[row["view"]], width, height)
+        return frame.repeat(1, int(row["frames"]), 1, 1)
+    return read_window(
+        CLIPS / row["file"], int(row["start"]), int(row["frames"]),
+        width, height, float(row["fps"]))
+
+
 def reference_tensor(path, width, height):
     """Scale and center-crop one reference the way Wan's i2v preprocess does."""
     img = Image.open(path).convert("RGB")
@@ -250,12 +288,16 @@ def main():
     parser.add_argument("--height", type=int, default=832)
     parser.add_argument("--lr", type=float, default=1e-4)
     parser.add_argument("--shift", type=float, default=5.0)
+    parser.add_argument("--sigma-min", type=float, default=None)
+    parser.add_argument("--sigma-max", type=float, default=None)
     parser.add_argument("--text-drop", type=float, default=0.1)
     parser.add_argument("--anchor-prob", type=float, default=0.25)
     parser.add_argument("--pin-first", action="store_true")
     parser.add_argument("--sheet-prob", type=float, default=0.1)
     parser.add_argument("--clip-ref", action="store_true")
     parser.add_argument("--ref-prob", type=float, default=0.4)
+    parser.add_argument("--phases", type=Path, default=None)
+    parser.add_argument("--identity-prob", type=float, default=0.5)
     parser.add_argument("--attn-only", action="store_true")
     parser.add_argument("--downweight", action="store_true")
     parser.add_argument("--seed", type=int, default=81)
@@ -280,56 +322,90 @@ def main():
         raise SystemExit("--ref-prob must be between 0 and 1")
     if args.clip_ref and args.pin_first:
         raise SystemExit("--clip-ref and --pin-first are different objectives")
-    if not args.clip_ref:
+    if not 0.0 < args.identity_prob < 1.0:
+        raise SystemExit("--identity-prob must be between 0 and 1")
+    band = args.sigma_min is not None or args.sigma_max is not None
+    if band and (args.sigma_min is None or args.sigma_max is None):
+        raise SystemExit("--sigma-min and --sigma-max must be set together")
+    if band and not (0.0 < args.sigma_min < args.sigma_max < 1.0):
+        raise SystemExit("--sigma-min and --sigma-max must satisfy 0 < min < max < 1")
+    if not args.clip_ref or args.phases:
         for label, path in REFS.items():
             if not path.is_file():
                 raise SystemExit("missing %s reference: %s" % (label, path))
 
-    rows = load_rows()
-    if args.tier != "all":
-        rows = [row for row in rows if row["tier"] == args.tier]
-        if not rows:
-            raise SystemExit("no clips with tier %s" % args.tier)
-    clean = sum(r["seconds"] for r in rows if r["tier"] == "clean")
-    noisy = sum(r["seconds"] for r in rows if r["tier"] == "noisy")
-    print("CLIPS %s tier %s clean_s %.1f noisy_s %.1f" % (
-        len(rows), args.tier, clean, noisy), flush=True)
-    if args.downweight:
-        touched = []
+    phase_mode = args.phases is not None
+    identity_rows = []
+    action_rows = []
+    if phase_mode:
+        if args.clip_ref or args.pin_first or band:
+            raise SystemExit("--phases replaces clip-ref, pin-first, and the sigma band")
+        identity_rows, action_rows = load_phases(args.phases)
+        rows = identity_rows + action_rows
+        print("PHASES identity %s action %s captions %s" % (
+            len(identity_rows), len(action_rows), len({r["caption"] for r in rows})), flush=True)
+        print("SIGMA_SHIFT %s identity_prob %s" % (args.shift, args.identity_prob), flush=True)
+        if args.check_data:
+            bad = 0
+            for row in rows:
+                video = phase_video(row, args.width, args.height)
+                if video is None or video.shape[1] != row["frames"]:
+                    bad += 1
+                    print("PHASE_BAD %s" % row["id"], flush=True)
+            print("PHASE_CHECK %s/%s" % (len(rows) - bad, len(rows)), flush=True)
+            if bad:
+                raise SystemExit("%s phase windows failed to decode" % bad)
+            return
+    else:
+        rows = load_rows()
+        if args.tier != "all":
+            rows = [row for row in rows if row["tier"] == args.tier]
+            if not rows:
+                raise SystemExit("no clips with tier %s" % args.tier)
+        clean = sum(r["seconds"] for r in rows if r["tier"] == "clean")
+        noisy = sum(r["seconds"] for r in rows if r["tier"] == "noisy")
+        print("CLIPS %s tier %s clean_s %.1f noisy_s %.1f" % (
+            len(rows), args.tier, clean, noisy), flush=True)
+        if band:
+            print("SIGMA_UNIFORM %.2f %.2f" % (args.sigma_min, args.sigma_max), flush=True)
+        else:
+            print("SIGMA_SHIFT %s" % args.shift, flush=True)
+        if args.downweight:
+            touched = []
+            for row in rows:
+                if row["file"] in DOWNWEIGHT:
+                    row["sample_weight"] = round(float(row["sample_weight"]) / 3.0, 4)
+                    touched.append(row["file"])
+            print("DOWNWEIGHT %s" % " ".join(touched), flush=True)
         for row in rows:
-            if row["file"] in DOWNWEIGHT:
-                row["sample_weight"] = round(float(row["sample_weight"]) / 3.0, 4)
-                touched.append(row["file"])
-        print("DOWNWEIGHT %s" % " ".join(touched), flush=True)
-    for row in rows:
-        row["starts"] = uniform_starts(row["nframes"], args.frames)
-    covered = sum(1 for row in rows if row["starts"])
-    short = [row["file"] for row in rows if not row["starts"]]
-    print("UNIFORM_WINDOWS %s/%s clips" % (covered, len(rows)), flush=True)
-    if short:
-        print("SHORT %s" % " ".join(short), flush=True)
-    if args.check_data:
-        row = rows[0]
-        video = read_window(row["path"], 0, args.frames, args.width, args.height, row["fps"])
-        print("CHECK %s %s fps %.3f frames %s tensor %s" % (
-            row["file"], row["tier"], row["fps"], row["nframes"], tuple(video.shape)), flush=True)
-        if args.clip_ref:
-            far = near = inside = missing = 0
-            for item in rows:
-                for start in item["starts"]:
-                    window_end = start + args.frames
-                    nframes = item["nframes"]
-                    if any(i <= start - 16 or i >= window_end + 16 for i in range(nframes)):
-                        far += 1
-                    elif any(i < start or i >= window_end for i in range(nframes)):
-                        near += 1
-                    elif start + 1 < min(window_end, nframes):
-                        inside += 1
-                    else:
-                        missing += 1
-            print("CLIPREF far %s near %s inside %s missing %s" % (
-                far, near, inside, missing), flush=True)
-        return
+            row["starts"] = uniform_starts(row["nframes"], args.frames)
+        covered = sum(1 for row in rows if row["starts"])
+        short = [row["file"] for row in rows if not row["starts"]]
+        print("UNIFORM_WINDOWS %s/%s clips" % (covered, len(rows)), flush=True)
+        if short:
+            print("SHORT %s" % " ".join(short), flush=True)
+        if args.check_data:
+            row = rows[0]
+            video = read_window(row["path"], 0, args.frames, args.width, args.height, row["fps"])
+            print("CHECK %s %s fps %.3f frames %s tensor %s" % (
+                row["file"], row["tier"], row["fps"], row["nframes"], tuple(video.shape)), flush=True)
+            if args.clip_ref:
+                far = near = inside = missing = 0
+                for item in rows:
+                    for start in item["starts"]:
+                        window_end = start + args.frames
+                        nframes = item["nframes"]
+                        if any(i <= start - 16 or i >= window_end + 16 for i in range(nframes)):
+                            far += 1
+                        elif any(i < start or i >= window_end for i in range(nframes)):
+                            near += 1
+                        elif start + 1 < min(window_end, nframes):
+                            inside += 1
+                        else:
+                            missing += 1
+                print("CLIPREF far %s near %s inside %s missing %s" % (
+                    far, near, inside, missing), flush=True)
+            return
 
     sys.path.insert(0, str(WAN_REPO))
     from wan.configs import WAN_CONFIGS
@@ -367,7 +443,7 @@ def main():
         device=device)
     print("VAE_READY", flush=True)
     ref_latent = {}
-    if not args.clip_ref:
+    if not args.clip_ref and not phase_mode:
         with torch.no_grad():
             for label, path in REFS.items():
                 frame = reference_tensor(path, args.width, args.height)
@@ -393,26 +469,43 @@ def main():
 
     for step in range(1, args.steps + 1):
         t0 = time.time()
-        video = None
-        for _ in range(20):
-            row = pick(rows, rng)
-            if not row["starts"]:
-                print("SKIP_SHORT %s" % row["file"], flush=True)
-                continue
-            start = rng.choice(row["starts"])
-            video = read_window(
-                row["path"], start, args.frames, args.width, args.height, row["fps"])
-            if video is not None:
-                break
-        if video is None:
-            raise SystemExit("no full %s-frame window at step %s" % (args.frames, step))
+        phase_role = ""
+        if phase_mode:
+            phase_role = "identity" if rng.random() < args.identity_prob else "action"
+            pool = identity_rows if phase_role == "identity" else action_rows
+            row = pick(pool, rng)
+            video = phase_video(row, args.width, args.height)
+            if video is None:
+                raise SystemExit("phase window failed: %s" % row["id"])
+            start = int(row["start"])
+        else:
+            video = None
+            start = 0
+            for _ in range(20):
+                row = pick(rows, rng)
+                if not row["starts"]:
+                    print("SKIP_SHORT %s" % row["file"], flush=True)
+                    continue
+                start = rng.choice(row["starts"])
+                video = read_window(
+                    row["path"], start, args.frames, args.width, args.height, row["fps"])
+                if video is not None:
+                    break
+            if video is None:
+                raise SystemExit("no full %s-frame window at step %s" % (args.frames, step))
         with torch.no_grad():
             latent = vae.encode([video.to(device)])[0].detach()
         _, frames, height, width = latent.shape
         tokens_per_frame = (height // patch_h) * (width // patch_w)
         n_tok = frames * tokens_per_frame
         ref_frame = None
-        if args.clip_ref:
+        if phase_mode:
+            sheet = False
+            pin = "none"
+            if phase_role == "action" and rng.random() < 0.5:
+                pin = "phase"
+                ref_frame = start
+        elif args.clip_ref:
             sheet = False
             pin = "none"
             if rng.random() < args.ref_prob:
@@ -449,9 +542,12 @@ def main():
             latent = latent.clone()
             latent[:, :1] = ref_latent[label]
         noise = torch.randn_like(latent)
-        u = torch.rand((), device=device)
-        sigma = args.shift * u / (1 + (args.shift - 1) * u)
-        sigma = sigma.clamp(1e-4, 1 - 1e-4)
+        if band:
+            sigma = torch.empty((), device=device).uniform_(args.sigma_min, args.sigma_max)
+        else:
+            u = torch.rand((), device=device)
+            sigma = args.shift * u / (1 + (args.shift - 1) * u)
+            sigma = sigma.clamp(1e-4, 1 - 1e-4)
         noisy = (1 - sigma) * latent + sigma * noise
         if pin != "none":
             noisy[:, :1] = latent[:, :1]
@@ -481,6 +577,7 @@ def main():
             "file": row["file"],
             "tier": row["tier"],
             "pin": pin,
+            "role": phase_role,
             "ref_frame": ref_frame,
             "view": row.get("view", ""),
             "seconds": round(time.time() - t0, 2),
