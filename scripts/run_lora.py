@@ -81,8 +81,12 @@ def main():
     args = parser.parse_args()
     shot = args.shot
     spec = json.loads((shot / "shot.json").read_text(encoding="utf-8"))
-    if not Path(spec["lora"]).is_file():
-        raise SystemExit("lora file missing: %s" % spec["lora"])
+    loras = [(spec["lora"], float(spec.get("lora_scale", 1.0)))]
+    if spec.get("lora2"):
+        loras.append((spec["lora2"], float(spec.get("lora2_scale", 1.0))))
+    for path, _scale in loras:
+        if not Path(path).is_file():
+            raise SystemExit("lora file missing: %s" % path)
     seeds = [int(s) for s in spec.get("seeds") or [spec.get("seed", 42)]]
     logging.basicConfig(level=logging.INFO, format="[%(asctime)s] %(levelname)s: %(message)s")
 
@@ -118,7 +122,8 @@ def main():
         t5_cpu=True,
         convert_model_dtype=True,
     )
-    apply_lora(pipe.model, spec["lora"], float(spec.get("lora_scale", 1.0)))
+    for path, scale in loras:
+        apply_lora(pipe.model, path, scale)
     image = None
     if spec.get("text_only"):
         print("TEXT_ONLY", flush=True)

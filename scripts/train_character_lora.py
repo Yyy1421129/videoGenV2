@@ -14,9 +14,12 @@ Noise defaults to the shift-5 map, which piles steps near sigma 1. Pass
 instead, so the loss sees the frames where the person is already visible.
 
 With --phases, each step is either an identity window or an action phase
-from that manifest. Identity steps noise every frame. Action steps do the
-same on half of their draws, and on the other half keep the window's own
-first latent frame clean. Far-frame clip references are not used.
+from that manifest. --identity-prob 1 trains the identity rows only.
+Identity steps noise every frame. Action steps noise every frame as well,
+unless --phase-pin-prob keeps the window's own first latent frame clean on
+that fraction of action steps. Far-frame clip references are not used.
+--frozen-lora adds a finished LoRA as a residual that is not trained and
+is not written into the new checkpoint.
 
 With --pin-first, every step keeps the first latent frame clean at timestep
 0 and leaves it out of the loss. That frame is the encoded window, so the
@@ -83,6 +86,9 @@ class LoRALinear(nn.Module):
         self.lora_A = nn.Parameter(torch.empty(rank, base.in_features))
         self.lora_B = nn.Parameter(torch.zeros(base.out_features, rank))
         nn.init.normal_(self.lora_A, std=1.0 / math.sqrt(rank))
+        self.register_buffer("frozen_A", None, persistent=False)
+        self.register_buffer("frozen_B", None, persistent=False)
+        self.frozen_scale = 1.0
 
     def forward(self, x):
         # Wan casts some activations to fp32 before the linear, while the
@@ -94,9 +100,12 @@ class LoRALinear(nn.Module):
             bias = self.base.bias
             x_base = x.to(dtype=weight.dtype)
             y = F.linear(x_base, weight, bias if bias is not None else None)
-            x_lora = x.to(dtype=self.lora_A.dtype)
-            delta = (x_lora @ self.lora_A.transpose(0, 1)) @ self.lora_B.transpose(0, 1)
-            return (y + delta.to(dtype=y.dtype)).to(dtype=out_dtype)
+        x_lora = x.to(dtype=self.lora_A.dtype)
+        delta = (x_lora @ self.lora_A.transpose(0, 1)) @ self.lora_B.transpose(0, 1)
+        if self.frozen_A is not None:
+            frozen = (x_lora @ self.frozen_A.transpose(0, 1)) @ self.frozen_B.transpose(0, 1)
+            delta = delta + float(self.frozen_scale) * frozen
+        return (y + delta.to(dtype=y.dtype)).to(dtype=out_dtype)
 
 
 def probe(path):
@@ -204,8 +213,8 @@ def load_phases(path):
         row["sample_weight"] = float(row.get("sample_weight", 1.0))
     identity = [row for row in rows if row["role"] == "identity"]
     action = [row for row in rows if row["role"] == "action"]
-    if not identity or not action:
-        raise SystemExit("phase manifest needs both identity and action windows")
+    if not identity:
+        raise SystemExit("phase manifest needs identity windows")
     return identity, action
 
 
@@ -216,6 +225,29 @@ def phase_video(row, width, height):
     return read_window(
         CLIPS / row["file"], int(row["start"]), int(row["frames"]),
         width, height, float(row["fps"]))
+
+
+def attach_frozen_lora(model, path, scale):
+    """Add a finished LoRA as a frozen residual. Its weights are not trained."""
+    from safetensors.torch import load_file
+    tensors = load_file(path)
+    attached = 0
+    missing = []
+    for name, module in model.named_modules():
+        if not isinstance(module, LoRALinear):
+            continue
+        key_a = "diffusion_model.%s.lora_A.weight" % name
+        key_b = "diffusion_model.%s.lora_B.weight" % name
+        if key_a not in tensors or key_b not in tensors:
+            missing.append(name)
+            continue
+        module.frozen_A = tensors[key_a].to(device=module.lora_A.device, dtype=module.lora_A.dtype)
+        module.frozen_B = tensors[key_b].to(device=module.lora_B.device, dtype=module.lora_B.dtype)
+        module.frozen_scale = float(scale)
+        attached += 1
+    print("FROZEN_LORA %s scale %s missing %s" % (attached, scale, len(missing)), flush=True)
+    if attached == 0:
+        raise SystemExit("frozen LoRA matched no layers: %s" % path)
 
 
 def reference_tensor(path, width, height):
@@ -298,6 +330,9 @@ def main():
     parser.add_argument("--ref-prob", type=float, default=0.4)
     parser.add_argument("--phases", type=Path, default=None)
     parser.add_argument("--identity-prob", type=float, default=0.5)
+    parser.add_argument("--phase-pin-prob", type=float, default=0.5)
+    parser.add_argument("--frozen-lora", type=Path, default=None)
+    parser.add_argument("--frozen-scale", type=float, default=1.0)
     parser.add_argument("--attn-only", action="store_true")
     parser.add_argument("--downweight", action="store_true")
     parser.add_argument("--seed", type=int, default=81)
@@ -322,8 +357,10 @@ def main():
         raise SystemExit("--ref-prob must be between 0 and 1")
     if args.clip_ref and args.pin_first:
         raise SystemExit("--clip-ref and --pin-first are different objectives")
-    if not 0.0 < args.identity_prob < 1.0:
+    if not 0.0 <= args.identity_prob <= 1.0:
         raise SystemExit("--identity-prob must be between 0 and 1")
+    if not 0.0 <= args.phase_pin_prob <= 1.0:
+        raise SystemExit("--phase-pin-prob must be between 0 and 1")
     band = args.sigma_min is not None or args.sigma_max is not None
     if band and (args.sigma_min is None or args.sigma_max is None):
         raise SystemExit("--sigma-min and --sigma-max must be set together")
@@ -341,10 +378,13 @@ def main():
         if args.clip_ref or args.pin_first or band:
             raise SystemExit("--phases replaces clip-ref, pin-first, and the sigma band")
         identity_rows, action_rows = load_phases(args.phases)
+        if not action_rows and args.identity_prob < 1.0:
+            raise SystemExit("action windows are required unless --identity-prob is 1")
         rows = identity_rows + action_rows
         print("PHASES identity %s action %s captions %s" % (
             len(identity_rows), len(action_rows), len({r["caption"] for r in rows})), flush=True)
-        print("SIGMA_SHIFT %s identity_prob %s" % (args.shift, args.identity_prob), flush=True)
+        print("SIGMA_SHIFT %s identity_prob %s phase_pin_prob %s" % (
+            args.shift, args.identity_prob, args.phase_pin_prob), flush=True)
         if args.check_data:
             bad = 0
             for row in rows:
@@ -458,6 +498,8 @@ def main():
     model.train()
     names = inject_lora(model, args.rank, attn_only=args.attn_only)
     checkpoint_blocks(model)
+    if args.frozen_lora is not None:
+        attach_frozen_lora(model, args.frozen_lora, args.frozen_scale)
     trainable = [p for p in model.parameters() if p.requires_grad]
     print("LORA_LAYERS %s trainable_params %s" % (
         len(names), sum(p.numel() for p in trainable)), flush=True)
@@ -502,7 +544,7 @@ def main():
         if phase_mode:
             sheet = False
             pin = "none"
-            if phase_role == "action" and rng.random() < 0.5:
+            if phase_role == "action" and rng.random() < args.phase_pin_prob:
                 pin = "phase"
                 ref_frame = start
         elif args.clip_ref:

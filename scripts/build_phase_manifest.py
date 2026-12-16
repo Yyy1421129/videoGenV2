@@ -14,7 +14,10 @@ import subprocess
 from pathlib import Path
 
 CLIPS = Path("/home/yi.yang/src/videoGenV2/project/deepseek/video_data_raw/clips")
-OUT = CLIPS / "phases_f49f.jsonl"
+OUT = CLIPS / "phases_f49g.jsonl"
+# 81 frames is 4*20+1. At 24fps that is 3.4s, long enough for a walk
+# stretch or a crouch and the following stand. Identity stays 17 frames.
+LONG = 81
 FFPROBE = "/home/yi.yang/miniforge3/envs/videogen-v2/bin/ffprobe"
 PREFIX = "蓝色长发蓝眼睛的鲸鱼娘，女仆装，围裙上有鲸鱼图案，赛璐璐动画。"
 
@@ -90,25 +93,9 @@ def main():
         })
 
     stand = "站立，双脚不迈步。镜头固定，全身从头发到鞋子都留在画面里。"
-    add("sheet", "正面", 0, 17, "identity", "正面", "正面全身，" + stand, 4.0)
-    add("sheet", "侧面", 0, 17, "identity", "侧面", "左侧面全身，" + stand, 4.0)
-    add("sheet", "背面或转身", 0, 17, "identity", "背面或转身", "背面全身，看不见脸。" + stand, 4.0)
-
-    # Standing holds between the two repetitions of a 12s clip, and the standing
-    # tail of the 5s back crouch. Caption names the stance, not the gesture.
-    for file, view, body in (
-        ("act_point_lamp_01.mp4", "正面", "正面全身，站立，双手在身侧。镜头固定，全身从头发到鞋子都留在画面里。"),
-        ("act_wave_room_01.mp4", "正面", "正面全身，站立，双手在身侧。镜头固定，全身从头发到鞋子都留在画面里。"),
-        ("act_bow_front_01.mp4", "正面", "正面全身，站立，双手在身侧。镜头固定，全身从头发到鞋子都留在画面里。"),
-        ("act_arms_front_01.mp4", "正面", "正面全身，站立，双手在身侧。镜头固定，全身从头发到鞋子都留在画面里。"),
-        ("ref_stand_01.mp4", "正面", "正面全身，站立，双手在身前。镜头固定，全身从头发到鞋子都留在画面里。"),
-        ("act_raise_side_01.mp4", "侧面", "左侧面全身，站立，手在身侧。镜头固定，全身从头发到鞋子都留在画面里。"),
-        ("act_crouch_back_01.mp4", "背面或转身", "背面全身，站立，双手在身侧。镜头固定，全身从头发到鞋子都留在画面里。"),
-        ("act_clasp_back_01.mp4", "背面或转身", "背面全身，站立，双手在身侧。镜头固定，全身从头发到鞋子都留在画面里。"),
-    ):
-        times = (8.5,) if file.startswith("ref_") else ((4.0,) if file == "act_crouch_back_01.mp4" else (5.2, 11.0))
-        for sec in times:
-            add("clip", file, sec, 17, "identity", view, body)
+    add("sheet", "正面", 0, 17, "identity", "正面", "正面全身，" + stand)
+    add("sheet", "侧面", 0, 17, "identity", "侧面", "左侧面全身，" + stand)
+    add("sheet", "背面或转身", 0, 17, "identity", "背面或转身", "背面全身，看不见脸。" + stand)
 
     # (file, view, do_body, return_body). Two cycles, six seconds apart.
     gesture = [
@@ -148,10 +135,10 @@ def main():
     ]
     for file, view, do_body, ret_body in gesture:
         for cycle in (0.0, 6.0):
-            add("clip", file, 1.0 + cycle, 49, "action", view, do_body)
+            add("clip", file, 0.4 + cycle, LONG, "action", view, do_body)
             add("clip", file, 4.0 + cycle, 33, "action", view, ret_body)
     # The later half of this clip turns toward the camera, so only the first cycle.
-    add("clip", "act_wave_right_01.mp4", 1.0, 49, "action", "侧面",
+    add("clip", "act_wave_right_01.mp4", 0.4, LONG, "action", "侧面",
         "右侧面全身，抬手挥动。镜头固定。")
     add("clip", "act_wave_right_01.mp4", 4.0, 33, "action", "侧面",
         "右侧面全身，挥动的手放下。镜头固定。")
@@ -159,22 +146,17 @@ def main():
     # Crouch or sit, three times across 12s.
     crouch = [
         ("act_crouch_ball_01.mp4", "正面",
-         "正面全身，蹲下，双手把球捧在身前。镜头固定。",
-         "正面全身，从蹲姿站直，双手和球留在身前。镜头固定。"),
+         "正面全身，蹲下再站直，双手把球留在身前。镜头固定。"),
         ("act_crouch_side_01.mp4", "侧面",
-         "左侧面全身，蹲下，双手留在身前。镜头固定。",
-         "左侧面全身，从蹲姿站直，双手留在身前。镜头固定。"),
+         "左侧面全身，蹲下再站直，双手留在身前。镜头固定。"),
         ("act_sit_chair_01.mp4", "正面",
-         "正面全身，坐到椅子上，双手放在膝上。镜头固定。",
-         "正面全身，从椅子上站起来。镜头固定。"),
+         "正面全身，坐到椅子上再站起来，双手放在膝上。镜头固定。"),
         ("act_sit_side_01.mp4", "侧面",
-         "左侧面全身，坐到长椅上。保持侧面。镜头固定。",
-         "左侧面全身，从长椅上站起来。保持侧面。镜头固定。"),
+         "左侧面全身，坐到长椅上再站起来。保持侧面。镜头固定。"),
     ]
-    for file, view, down, up in crouch:
+    for file, view, body in crouch:
         for cycle in (0.0, 4.0, 8.0):
-            add("clip", file, 0.3 + cycle, 33, "action", view, down)
-            add("clip", file, 2.2 + cycle, 33, "action", view, up)
+            add("clip", file, 0.2 + cycle, LONG, "action", view, body)
 
     gait = [
         ("act_walk_side_01.mp4", "侧面", "左侧面全身，向画面左侧走，前后脚分开，不转向镜头。镜头固定。"),
@@ -185,35 +167,25 @@ def main():
         ("act_jog_side_01.mp4", "侧面", "左侧面全身，向左小跑，前后脚分开。镜头固定。"),
     ]
     for file, view, body in gait:
-        for sec in (1.0, 7.0):
-            add("clip", file, sec, 49, "action", view, body)
+        for sec in (0.5, 6.0):
+            add("clip", file, sec, LONG, "action", view, body)
 
-    # One pass, about five seconds.
-    add("clip", "act_crouch_back_01.mp4", 0.2, 49, "action", "背面或转身",
-        "背面全身，蹲下，双手在身前抱着球，肘向两侧。镜头固定。")
-    add("clip", "act_crouch_back_01.mp4", 2.8, 33, "action", "背面或转身",
-        "背面全身，从蹲姿站直，双手留在身前。镜头固定。")
-    add("clip", "act_raise_back_01.mp4", 0.6, 33, "action", "背面或转身",
-        "背面全身，右手从身侧抬到肩高，肘向外侧弯。不回头。镜头固定。")
-    add("clip", "act_raise_back_01.mp4", 2.6, 33, "action", "背面或转身",
-        "背面全身，抬起的右手放下。不回头。镜头固定。")
-    add("clip", "act_cup_back_01.mp4", 0.6, 33, "action", "背面或转身",
-        "背面全身，右手伸到身前拿起杯子，肘留在身侧。镜头固定。")
-    add("clip", "act_cup_back_01.mp4", 2.6, 33, "action", "背面或转身",
-        "背面全身，右手把杯子放回。镜头固定。")
-    add("clip", "act_bow_back_01.mp4", 0.6, 33, "action", "背面或转身",
-        "背面全身，向前鞠躬，双手沿身侧向下。不回头。镜头固定。")
-    add("clip", "act_bow_back_01.mp4", 2.6, 33, "action", "背面或转身",
-        "背面全身，从鞠躬站直。不回头。镜头固定。")
-    add("clip", "act_push_door_01.mp4", 0.8, 33, "action", "背面或转身",
-        "背面全身，双手放到身前的门上向前推。不回头。镜头固定。")
-    add("clip", "act_push_door_01.mp4", 2.8, 33, "action", "背面或转身",
-        "背面全身，推门的双手放下。不回头。镜头固定。")
-    add("clip", "act_pole_front_01.mp4", 1.0, 49, "action", "正面",
+    # One pass, about five seconds. 81 frames covers the crouch and the rise.
+    add("clip", "act_crouch_back_01.mp4", 0.2, LONG, "action", "背面或转身",
+        "背面全身，蹲下再站直，双手在身前抱着球，肘向两侧。镜头固定。")
+    add("clip", "act_raise_back_01.mp4", 0.3, LONG, "action", "背面或转身",
+        "背面全身，右手从身侧抬到肩高再放下，肘向外侧弯。不回头。镜头固定。")
+    add("clip", "act_cup_back_01.mp4", 0.3, LONG, "action", "背面或转身",
+        "背面全身，右手伸到身前拿起杯子再放回，肘留在身侧。镜头固定。")
+    add("clip", "act_bow_back_01.mp4", 0.3, LONG, "action", "背面或转身",
+        "背面全身，向前鞠躬再站直，双手沿身侧向下。不回头。镜头固定。")
+    add("clip", "act_push_door_01.mp4", 0.3, LONG, "action", "背面或转身",
+        "背面全身，双手放到身前的门上向前推，再放下。不回头。镜头固定。")
+    add("clip", "act_pole_front_01.mp4", 0.3, LONG, "action", "正面",
         "正面全身，双手握住身前一根竖着的木棍。镜头固定。")
-    add("clip", "act_box_front_01.mp4", 1.0, 49, "action", "正面",
+    add("clip", "act_box_front_01.mp4", 0.5, LONG, "action", "正面",
         "正面全身，双手把盒子抱在胸口。镜头固定。")
-    add("clip", "act_box_front_01.mp4", 7.0, 49, "action", "正面",
+    add("clip", "act_box_front_01.mp4", 6.0, LONG, "action", "正面",
         "正面全身，双手把盒子抱在胸口。镜头固定。")
 
     # Reference-to-video clips are 30fps and about 10s. One window on the
@@ -238,8 +210,8 @@ def main():
         ("ref_cup_back_01.mp4", "背面或转身", "背面全身，右手伸到身前拿起杯子，肘留在身侧。镜头固定。"),
     ]
     for file, view, body in refs:
-        for sec in (1.5, 6.0):
-            add("clip", file, sec, 41, "action", view, body)
+        for sec in (1.0, 5.5):
+            add("clip", file, sec, LONG, "action", view, body)
 
     OUT.write_text("".join(json.dumps(row, ensure_ascii=False) + "\n" for row in rows), encoding="utf-8")
     ident = [r for r in rows if r["role"] == "identity"]
